@@ -1,0 +1,12 @@
+# Build artifacts
+source/midi_player
+*.o
+*.elf
+*.hex
+*.exe
+
+# Editor / OS files
+*~
+\#*#
+.vscode/
+.DS_Store
