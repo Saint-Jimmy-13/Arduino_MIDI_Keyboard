@@ -161,6 +161,15 @@ int main(void) {
             scan_tick = 0;
             scan_keys();
         }
-        sleep_mode();
+
+        cli();
+        if (!scan_tick) {
+            sleep_enable();
+            sei();
+            sleep_cpu();
+            sleep_disable();
+        } else {
+            sei();
+        }
     }
 }

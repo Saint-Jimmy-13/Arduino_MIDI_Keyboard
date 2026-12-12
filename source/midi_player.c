@@ -77,7 +77,7 @@ static const char* resolve_soundfont(const char* user_path) {
 }
 
 static int configure_serial_port(const char* port_name) {
-    int fd = open(port_name, O_RDWR | O_NOCTTY);
+    int fd = open(port_name, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "Error: unable to open serial port '%s': %s\n",
                 port_name, strerror(errno));
@@ -117,10 +117,20 @@ static int configure_serial_port(const char* port_name) {
 
 static pid_t start_fluidsynth(const char* soundfont,
                               const char* audio_driver,
-                              const char* port_name) {
+                              const char* port_name,
+                              int* out_stdin_fd) {
+    int stdin_pipe[2];
+    if (pipe(stdin_pipe) < 0) {
+        perror("Error: pipe() failed");
+        return -1;
+    }
+    fcntl(stdin_pipe[1], F_SETFD, FD_CLOEXEC);
+
     pid_t pid = fork();
     if (pid < 0) {
         perror("Error: fork() failed");
+        close(stdin_pipe[0]);
+        close(stdin_pipe[1]);
         return -1;
     }
 
@@ -128,9 +138,16 @@ static pid_t start_fluidsynth(const char* soundfont,
         /* Place FluidSynth in its own process group so Ctrl+C is handled cleanly by parent */
         setpgid(0, 0);
 
-        int devnull = open("/dev/null", O_RDONLY);
+        /* Keep FluidSynth alive via stdin pipe without opening any TCP server socket */
+        close(stdin_pipe[1]);
+        dup2(stdin_pipe[0], STDIN_FILENO);
+        if (stdin_pipe[0] > STDERR_FILENO) {
+            close(stdin_pipe[0]);
+        }
+
+        int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
             if (devnull > STDERR_FILENO) {
                 close(devnull);
             }
@@ -139,8 +156,6 @@ static pid_t start_fluidsynth(const char* soundfont,
         const char* args[16];
         int i = 0;
         args[i++] = "fluidsynth";
-        args[i++] = "-s";
-        args[i++] = "-i";
         args[i++] = "-q";
         args[i++] = "-m";
         args[i++] = "alsa_seq";
@@ -150,6 +165,7 @@ static pid_t start_fluidsynth(const char* soundfont,
             args[i++] = "-a";
             args[i++] = audio_driver;
         }
+        args[i++] = "--";
         args[i++] = soundfont;
         args[i++] = NULL;
 
@@ -158,6 +174,8 @@ static pid_t start_fluidsynth(const char* soundfont,
         _exit(127);
     }
 
+    close(stdin_pipe[0]);
+    *out_stdin_fd = stdin_pipe[1];
     return pid;
 }
 
@@ -197,15 +215,16 @@ static bool find_seq_input_port(snd_seq_t* seq,
 
 static bool wait_and_connect_fluidsynth(snd_seq_t* seq,
                                         int out_port,
-                                        pid_t fs_pid,
+                                        pid_t* fs_pid,
                                         const char* port_name) {
     struct timespec step = { 0, POLL_INTERVAL_MS * 1000000L };
     int max_attempts = FLUIDSYNTH_WAIT_MS / POLL_INTERVAL_MS;
 
     for (int attempt = 0; attempt < max_attempts && !should_exit; ++attempt) {
         int status = 0;
-        pid_t exited = waitpid(fs_pid, &status, WNOHANG);
-        if (exited == fs_pid) {
+        pid_t exited = waitpid(*fs_pid, &status, WNOHANG);
+        if (exited == *fs_pid) {
+            *fs_pid = -1;
             fprintf(stderr, "Error: FluidSynth exited unexpectedly during startup.\n");
             return false;
         }
@@ -321,6 +340,7 @@ int main(int argc, char* argv[]) {
 
     int exit_code = 1;
     int serial_fd = -1;
+    int fs_stdin_fd = -1;
     snd_seq_t* seq = NULL;
     int out_port = -1;
     pid_t fluidsynth_pid = -1;
@@ -353,12 +373,12 @@ int main(int argc, char* argv[]) {
     printf("Serial port: %s\n", serial_port);
     fflush(stdout);
 
-    fluidsynth_pid = start_fluidsynth(soundfont, audio_driver, fs_port_name);
+    fluidsynth_pid = start_fluidsynth(soundfont, audio_driver, fs_port_name, &fs_stdin_fd);
     if (fluidsynth_pid < 0) {
         goto cleanup;
     }
 
-    if (!wait_and_connect_fluidsynth(seq, out_port, fluidsynth_pid, fs_port_name)) {
+    if (!wait_and_connect_fluidsynth(seq, out_port, &fluidsynth_pid, fs_port_name)) {
         goto cleanup;
     }
 
@@ -387,9 +407,12 @@ int main(int argc, char* argv[]) {
         if (ready == 0) {
             continue;
         }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            fprintf(stderr, "Serial device disconnected.\n");
-            break;
+        if (!(pfd.revents & POLLIN)) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                fprintf(stderr, "Serial device disconnected.\n");
+                break;
+            }
+            continue;
         }
 
         ssize_t n = read(serial_fd, read_buf, sizeof(read_buf));
@@ -440,6 +463,9 @@ cleanup:
     }
     if (seq != NULL) {
         snd_seq_close(seq);
+    }
+    if (fs_stdin_fd >= 0) {
+        close(fs_stdin_fd);
     }
     if (fluidsynth_pid > 0) {
         kill(fluidsynth_pid, SIGTERM);
